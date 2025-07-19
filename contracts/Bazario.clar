@@ -8,14 +8,22 @@
 (define-constant err-invalid-vote (err u106))
 (define-constant err-proposal-not-active (err u107))
 (define-constant err-already-voted (err u108))
+(define-constant err-escrow-not-found (err u109))
+(define-constant err-escrow-already-released (err u110))
+(define-constant err-escrow-not-disputed (err u111))
+(define-constant err-dispute-timeout (err u112))
+(define-constant err-escrow-expired (err u113))
+(define-constant err-invalid-escrow-status (err u114))
 
 (define-data-var membership-fee uint u1000000)
 (define-data-var listing-fee uint u100000)
 (define-data-var platform-fee-percentage uint u250)
 (define-data-var next-listing-id uint u1)
 (define-data-var next-proposal-id uint u1)
+(define-data-var next-escrow-id uint u1)
 (define-data-var total-members uint u0)
 (define-data-var contract-balance uint u0)
+(define-data-var escrow-dispute-period uint u2016)
 
 (define-map members principal bool)
 (define-map member-join-block principal uint)
@@ -62,6 +70,32 @@
 )
 
 (define-map member-reputation principal uint)
+
+(define-map escrows
+  uint
+  {
+    buyer: principal,
+    seller: principal,
+    amount: uint,
+    listing-id: uint,
+    status: (string-ascii 20),
+    created-at: uint,
+    expires-at: uint,
+    dispute-raised-at: (optional uint),
+    dispute-reason: (optional (string-ascii 200))
+  }
+)
+
+(define-map escrow-messages
+  { escrow-id: uint, message-id: uint }
+  {
+    sender: principal,
+    message: (string-ascii 300),
+    timestamp: uint
+  }
+)
+
+(define-map escrow-message-count uint uint)
 
 (define-public (join-marketplace)
   (let
@@ -243,6 +277,175 @@
   )
 )
 
+(define-public (create-escrow (listing-id uint))
+  (let
+    (
+      (listing (unwrap! (map-get? listings listing-id) err-invalid-listing))
+      (item-price (get price listing))
+      (seller (get seller listing))
+      (escrow-id (var-get next-escrow-id))
+      (expires-at (+ stacks-block-height u1440))
+    )
+    (asserts! (is-member tx-sender) err-not-member)
+    (asserts! (get available listing) err-listing-not-available)
+    (asserts! (not (is-eq tx-sender seller)) err-unauthorized)
+    (try! (stx-transfer? item-price tx-sender (as-contract tx-sender)))
+    (map-set escrows escrow-id
+      {
+        buyer: tx-sender,
+        seller: seller,
+        amount: item-price,
+        listing-id: listing-id,
+        status: "active",
+        created-at: stacks-block-height,
+        expires-at: expires-at,
+        dispute-raised-at: none,
+        dispute-reason: none
+      }
+    )
+    (map-set escrow-message-count escrow-id u0)
+    (var-set next-escrow-id (+ escrow-id u1))
+    (var-set contract-balance (+ (var-get contract-balance) item-price))
+    (ok escrow-id)
+  )
+)
+
+(define-public (confirm-delivery (escrow-id uint))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) err-escrow-not-found))
+      (buyer (get buyer escrow))
+      (seller (get seller escrow))
+      (amount (get amount escrow))
+      (platform-fee (/ (* amount (var-get platform-fee-percentage)) u10000))
+      (seller-amount (- amount platform-fee))
+    )
+    (asserts! (is-eq tx-sender buyer) err-unauthorized)
+    (asserts! (is-eq (get status escrow) "active") err-invalid-escrow-status)
+    (try! (as-contract (stx-transfer? seller-amount (as-contract tx-sender) seller)))
+    (map-set escrows escrow-id (merge escrow { status: "completed" }))
+    (var-set contract-balance (- (var-get contract-balance) seller-amount))
+    (unwrap! (update-reputation seller u10) err-unauthorized)
+    (unwrap! (update-reputation buyer u5) err-unauthorized)
+    (ok true)
+  )
+)
+
+(define-public (release-escrow-auto (escrow-id uint))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) err-escrow-not-found))
+      (seller (get seller escrow))
+      (amount (get amount escrow))
+      (platform-fee (/ (* amount (var-get platform-fee-percentage)) u10000))
+      (seller-amount (- amount platform-fee))
+    )
+    (asserts! (is-eq (get status escrow) "active") err-invalid-escrow-status)
+    (asserts! (> stacks-block-height (get expires-at escrow)) err-escrow-expired)
+    (asserts! (is-none (get dispute-raised-at escrow)) err-escrow-not-disputed)
+    (try! (as-contract (stx-transfer? seller-amount (as-contract tx-sender) seller)))
+    (map-set escrows escrow-id (merge escrow { status: "auto-released" }))
+    (var-set contract-balance (- (var-get contract-balance) seller-amount))
+    (unwrap! (update-reputation seller u5) err-unauthorized)
+    (ok true)
+  )
+)
+
+(define-public (raise-dispute (escrow-id uint) (reason (string-ascii 200)))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) err-escrow-not-found))
+      (buyer (get buyer escrow))
+    )
+    (asserts! (is-eq tx-sender buyer) err-unauthorized)
+    (asserts! (is-eq (get status escrow) "active") err-invalid-escrow-status)
+    (asserts! (< stacks-block-height (get expires-at escrow)) err-escrow-expired)
+    (map-set escrows escrow-id 
+      (merge escrow 
+        { 
+          status: "disputed",
+          dispute-raised-at: (some stacks-block-height),
+          dispute-reason: (some reason)
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (resolve-dispute (escrow-id uint) (award-to-buyer bool))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) err-escrow-not-found))
+      (buyer (get buyer escrow))
+      (seller (get seller escrow))
+      (amount (get amount escrow))
+      (dispute-start (unwrap! (get dispute-raised-at escrow) err-escrow-not-disputed))
+      (platform-fee (/ (* amount (var-get platform-fee-percentage)) u10000))
+      (award-amount (- amount platform-fee))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-eq (get status escrow) "disputed") err-invalid-escrow-status)
+    (asserts! (> stacks-block-height (+ dispute-start (var-get escrow-dispute-period))) err-dispute-timeout)
+    (if award-to-buyer
+      (begin
+        (try! (as-contract (stx-transfer? award-amount (as-contract tx-sender) buyer)))
+        (map-set escrows escrow-id (merge escrow { status: "refunded" }))
+        (unwrap! (update-reputation seller (- u10)) err-unauthorized)
+      )
+      (begin
+        (try! (as-contract (stx-transfer? award-amount (as-contract tx-sender) seller)))
+        (map-set escrows escrow-id (merge escrow { status: "seller-awarded" }))
+        (unwrap! (update-reputation seller u10) err-unauthorized)
+        (unwrap! (update-reputation buyer u5) err-unauthorized)
+      )
+    )
+    (var-set contract-balance (- (var-get contract-balance) award-amount))
+    (ok true)
+  )
+)
+
+(define-public (add-escrow-message (escrow-id uint) (message (string-ascii 300)))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) err-escrow-not-found))
+      (buyer (get buyer escrow))
+      (seller (get seller escrow))
+      (message-count (default-to u0 (map-get? escrow-message-count escrow-id)))
+      (new-message-id (+ message-count u1))
+    )
+    (asserts! (or (is-eq tx-sender buyer) (is-eq tx-sender seller)) err-unauthorized)
+    (map-set escrow-messages 
+      { escrow-id: escrow-id, message-id: new-message-id }
+      {
+        sender: tx-sender,
+        message: message,
+        timestamp: stacks-block-height
+      }
+    )
+    (map-set escrow-message-count escrow-id new-message-id)
+    (ok new-message-id)
+  )
+)
+
+(define-public (cancel-escrow (escrow-id uint))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) err-escrow-not-found))
+      (buyer (get buyer escrow))
+      (seller (get seller escrow))
+      (amount (get amount escrow))
+    )
+    (asserts! (or (is-eq tx-sender buyer) (is-eq tx-sender seller)) err-unauthorized)
+    (asserts! (is-eq (get status escrow) "active") err-invalid-escrow-status)
+    (asserts! (is-none (get dispute-raised-at escrow)) err-escrow-not-disputed)
+    (try! (as-contract (stx-transfer? amount (as-contract tx-sender) buyer)))
+    (map-set escrows escrow-id (merge escrow { status: "cancelled" }))
+    (var-set contract-balance (- (var-get contract-balance) amount))
+    (ok true)
+  )
+)
+
 (define-read-only (get-listing (listing-id uint))
   (map-get? listings listing-id)
 )
@@ -289,4 +492,24 @@
 
 (define-read-only (get-member-join-block (user principal))
   (map-get? member-join-block user)
+)
+
+(define-read-only (get-escrow (escrow-id uint))
+  (map-get? escrows escrow-id)
+)
+
+(define-read-only (get-escrow-message (escrow-id uint) (message-id uint))
+  (map-get? escrow-messages { escrow-id: escrow-id, message-id: message-id })
+)
+
+(define-read-only (get-escrow-message-count (escrow-id uint))
+  (default-to u0 (map-get? escrow-message-count escrow-id))
+)
+
+(define-read-only (get-next-escrow-id)
+  (var-get next-escrow-id)
+)
+
+(define-read-only (get-escrow-dispute-period)
+  (var-get escrow-dispute-period)
 )
