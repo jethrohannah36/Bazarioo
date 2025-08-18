@@ -14,6 +14,12 @@
 (define-constant err-dispute-timeout (err u112))
 (define-constant err-escrow-expired (err u113))
 (define-constant err-invalid-escrow-status (err u114))
+(define-constant err-auction-not-found (err u115))
+(define-constant err-auction-ended (err u116))
+(define-constant err-auction-not-ended (err u117))
+(define-constant err-bid-too-low (err u118))
+(define-constant err-cannot-bid-own-auction (err u119))
+(define-constant err-auction-not-active (err u120))
 
 (define-data-var membership-fee uint u1000000)
 (define-data-var listing-fee uint u100000)
@@ -24,6 +30,9 @@
 (define-data-var total-members uint u0)
 (define-data-var contract-balance uint u0)
 (define-data-var escrow-dispute-period uint u2016)
+(define-data-var next-auction-id uint u1)
+(define-data-var auction-fee uint u150000)
+(define-data-var min-bid-increment uint u50000)
 
 (define-map members principal bool)
 (define-map member-join-block principal uint)
@@ -96,6 +105,40 @@
 )
 
 (define-map escrow-message-count uint uint)
+
+(define-map auctions
+  uint
+  {
+    seller: principal,
+    title: (string-ascii 100),
+    description: (string-ascii 500),
+    starting-price: uint,
+    reserve-price: uint,
+    current-bid: uint,
+    highest-bidder: (optional principal),
+    start-block: uint,
+    end-block: uint,
+    status: (string-ascii 20),
+    category: (string-ascii 50),
+    bid-count: uint
+  }
+)
+
+(define-map auction-bids
+  { auction-id: uint, bid-id: uint }
+  {
+    bidder: principal,
+    amount: uint,
+    timestamp: uint
+  }
+)
+
+(define-map auction-bid-count uint uint)
+
+(define-map bidder-refunds
+  { auction-id: uint, bidder: principal }
+  uint
+)
 
 (define-public (join-marketplace)
   (let
@@ -446,6 +489,164 @@
   )
 )
 
+(define-public (create-auction (title (string-ascii 100)) (description (string-ascii 500)) (starting-price uint) (reserve-price uint) (duration-blocks uint) (category (string-ascii 50)))
+  (let
+    (
+      (auction-id (var-get next-auction-id))
+      (auction-cost (var-get auction-fee))
+      (end-block (+ stacks-block-height duration-blocks))
+    )
+    (asserts! (is-member tx-sender) err-not-member)
+    (asserts! (> starting-price u0) err-invalid-listing)
+    (asserts! (>= reserve-price starting-price) err-invalid-listing)
+    (asserts! (> duration-blocks u144) err-invalid-listing)
+    (try! (stx-transfer? auction-cost tx-sender (as-contract tx-sender)))
+    (map-set auctions auction-id
+      {
+        seller: tx-sender,
+        title: title,
+        description: description,
+        starting-price: starting-price,
+        reserve-price: reserve-price,
+        current-bid: u0,
+        highest-bidder: none,
+        start-block: stacks-block-height,
+        end-block: end-block,
+        status: "active",
+        category: category,
+        bid-count: u0
+      }
+    )
+    (map-set auction-bid-count auction-id u0)
+    (var-set next-auction-id (+ auction-id u1))
+    (var-set contract-balance (+ (var-get contract-balance) auction-cost))
+    (ok auction-id)
+  )
+)
+
+(define-public (place-bid (auction-id uint) (bid-amount uint))
+  (let
+    (
+      (auction (unwrap! (map-get? auctions auction-id) err-auction-not-found))
+      (current-bid (get current-bid auction))
+      (min-bid (if (is-eq current-bid u0) 
+                  (get starting-price auction)
+                  (+ current-bid (var-get min-bid-increment))))
+      (bid-count (default-to u0 (map-get? auction-bid-count auction-id)))
+      (new-bid-id (+ bid-count u1))
+      (previous-bidder (get highest-bidder auction))
+    )
+    (asserts! (is-member tx-sender) err-not-member)
+    (asserts! (is-eq (get status auction) "active") err-auction-not-active)
+    (asserts! (< stacks-block-height (get end-block auction)) err-auction-ended)
+    (asserts! (not (is-eq tx-sender (get seller auction))) err-cannot-bid-own-auction)
+    (asserts! (>= bid-amount min-bid) err-bid-too-low)
+    (try! (stx-transfer? bid-amount tx-sender (as-contract tx-sender)))
+    (match previous-bidder
+      prev-bidder
+      (begin
+        (map-set bidder-refunds { auction-id: auction-id, bidder: prev-bidder } current-bid)
+        (try! (as-contract (stx-transfer? current-bid (as-contract tx-sender) prev-bidder)))
+      )
+      true
+    )
+    (map-set auctions auction-id 
+      (merge auction 
+        { 
+          current-bid: bid-amount,
+          highest-bidder: (some tx-sender),
+          bid-count: (+ (get bid-count auction) u1)
+        }
+      )
+    )
+    (map-set auction-bids
+      { auction-id: auction-id, bid-id: new-bid-id }
+      {
+        bidder: tx-sender,
+        amount: bid-amount,
+        timestamp: stacks-block-height
+      }
+    )
+    (map-set auction-bid-count auction-id new-bid-id)
+    (var-set contract-balance (+ (var-get contract-balance) bid-amount))
+    (var-set contract-balance (- (var-get contract-balance) current-bid))
+    (ok true)
+  )
+)
+
+(define-public (end-auction (auction-id uint))
+  (let
+    (
+      (auction (unwrap! (map-get? auctions auction-id) err-auction-not-found))
+      (seller (get seller auction))
+      (current-bid (get current-bid auction))
+      (reserve-price (get reserve-price auction))
+      (highest-bidder (get highest-bidder auction))
+      (platform-fee (/ (* current-bid (var-get platform-fee-percentage)) u10000))
+      (seller-amount (- current-bid platform-fee))
+    )
+    (asserts! (is-eq (get status auction) "active") err-auction-not-active)
+    (asserts! (>= stacks-block-height (get end-block auction)) err-auction-not-ended)
+    (if (and (> current-bid u0) (>= current-bid reserve-price))
+      (begin
+        (try! (as-contract (stx-transfer? seller-amount (as-contract tx-sender) seller)))
+        (map-set auctions auction-id (merge auction { status: "sold" }))
+        (var-set contract-balance (- (var-get contract-balance) seller-amount))
+        (unwrap! (update-reputation seller u15) err-unauthorized)
+        (match highest-bidder
+          winner (unwrap! (update-reputation winner u5) err-unauthorized)
+          true
+        )
+      )
+      (begin
+        (map-set auctions auction-id (merge auction { status: "unsold" }))
+        (match highest-bidder
+          bidder 
+          (begin
+            (try! (as-contract (stx-transfer? current-bid (as-contract tx-sender) bidder)))
+            (var-set contract-balance (- (var-get contract-balance) current-bid))
+          )
+          true
+        )
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (cancel-auction (auction-id uint))
+  (let
+    (
+      (auction (unwrap! (map-get? auctions auction-id) err-auction-not-found))
+      (seller (get seller auction))
+      (current-bid (get current-bid auction))
+      (highest-bidder (get highest-bidder auction))
+    )
+    (asserts! (is-eq tx-sender seller) err-unauthorized)
+    (asserts! (is-eq (get status auction) "active") err-auction-not-active)
+    (asserts! (is-eq current-bid u0) err-bid-too-low)
+    (map-set auctions auction-id (merge auction { status: "cancelled" }))
+    (ok true)
+  )
+)
+
+(define-public (extend-auction (auction-id uint) (additional-blocks uint))
+  (let
+    (
+      (auction (unwrap! (map-get? auctions auction-id) err-auction-not-found))
+      (seller (get seller auction))
+      (current-end (get end-block auction))
+      (new-end (+ current-end additional-blocks))
+    )
+    (asserts! (is-eq tx-sender seller) err-unauthorized)
+    (asserts! (is-eq (get status auction) "active") err-auction-not-active)
+    (asserts! (< stacks-block-height current-end) err-auction-ended)
+    (asserts! (<= additional-blocks u1440) err-invalid-listing)
+    (map-set auctions auction-id (merge auction { end-block: new-end }))
+    (ok true)
+  )
+)
+
 (define-read-only (get-listing (listing-id uint))
   (map-get? listings listing-id)
 )
@@ -513,3 +714,34 @@
 (define-read-only (get-escrow-dispute-period)
   (var-get escrow-dispute-period)
 )
+
+(define-read-only (get-auction (auction-id uint))
+  (map-get? auctions auction-id)
+)
+
+(define-read-only (get-auction-bid (auction-id uint) (bid-id uint))
+  (map-get? auction-bids { auction-id: auction-id, bid-id: bid-id })
+)
+
+(define-read-only (get-auction-bid-count (auction-id uint))
+  (default-to u0 (map-get? auction-bid-count auction-id))
+)
+
+(define-read-only (get-bidder-refund (auction-id uint) (bidder principal))
+  (default-to u0 (map-get? bidder-refunds { auction-id: auction-id, bidder: bidder }))
+)
+
+(define-read-only (get-next-auction-id)
+  (var-get next-auction-id)
+)
+
+(define-read-only (get-auction-fee)
+  (var-get auction-fee)
+)
+
+(define-read-only (get-min-bid-increment)
+  (var-get min-bid-increment)
+)
+
+
+
